@@ -1,364 +1,338 @@
 #!/usr/bin/env python3
-"""A tiny, flour-dusted kitchen robot proudly presents a lopsided sourdough.
+"""One Image: A Friendly Robot Trying to Bake Bread.
 
-Pure standard library. Draws the whole scene procedurally at 2x and
-downsamples, then writes a 1024x1024 PNG to /output/entry.png
-(or ./entry.png when /output is not writable, for local runs).
-Deterministic: fixed geometry, seeded flour specks, no network.
+Procedural, deterministic, stdlib-only PNG renderer.
+Writes a 1024x1024 PNG to /output/entry.png (fallback ./entry.png).
 """
 import math
 import os
-import random
 import struct
 import zlib
 
-S = 2                      # supersample factor
 W = H = 1024
-FW, FH = W * S, H * S
-buf = bytearray(FW * FH * 3)
-OX = OY = 0  # group offset, used to stage the robot left of the loaf
+SS = 2
+SW, SH = W * SS, H * SS
+buf = bytearray(SW * SH * 3)
 
 
-def put(x, y, c):
-    if 0 <= x < FW and 0 <= y < FH:
-        i = (y * FW + x) * 3
-        buf[i], buf[i + 1], buf[i + 2] = c
+def C(hexstr):
+    h = hexstr.lstrip("#")
+    return bytes((int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)))
 
 
-def blend(x, y, c, a):
-    if 0 <= x < FW and 0 <= y < FH:
-        i = (y * FW + x) * 3
-        buf[i] = int(buf[i] * (1 - a) + c[0] * a)
-        buf[i + 1] = int(buf[i + 1] * (1 - a) + c[1] * a)
-        buf[i + 2] = int(buf[i + 2] * (1 - a) + c[2] * a)
+def span(y, x0, x1, col):
+    if y < 0 or y >= SH:
+        return
+    x0 = max(0, int(round(x0)))
+    x1 = min(SW - 1, int(round(x1)))
+    if x1 < x0:
+        return
+    i = (y * SW + x0) * 3
+    buf[i:i + (x1 - x0 + 1) * 3] = col * (x1 - x0 + 1)
 
 
-def rect(x0, y0, x1, y1, c):
-    x0, y0 = x0 + OX, y0 + OY
-    x1, y1 = x1 + OX, y1 + OY
-    x0, y0, x1, y1 = int(x0 * S), int(y0 * S), int(x1 * S), int(y1 * S)
-    row = bytes(c) * max(0, x1 - x0)
-    for y in range(max(0, y0), min(FH, y1)):
-        i = (y * FW + max(0, x0)) * 3
-        buf[i:i + len(row)] = row
+def rect(x0, y0, x1, y1, col):
+    for y in range(int(y0 * SS), int(y1 * SS) + 1):
+        span(y, x0 * SS, x1 * SS, col)
 
 
-def ellipse(cx, cy, rx, ry, c, rot=0.0):
-    cx, cy, rx, ry = (cx + OX) * S, (cy + OY) * S, rx * S, ry * S
-    r = max(rx, ry)
-    cosr, sinr = math.cos(rot), math.sin(rot)
-    for y in range(int(cy - r), int(cy + r) + 1):
-        for x in range(int(cx - r), int(cx + r) + 1):
-            dx, dy = x - cx, y - cy
-            u = (dx * cosr + dy * sinr) / rx
-            v = (-dx * sinr + dy * cosr) / ry
-            if u * u + v * v <= 1.0:
-                put(x, y, c)
+def ellipse(cx, cy, rx, ry, col):
+    for yy in range(int((cy - ry) * SS), int((cy + ry) * SS) + 1):
+        t = ((yy / SS - cy) / ry) ** 2
+        if t > 1:
+            continue
+        dx = rx * math.sqrt(1 - t)
+        span(yy, (cx - dx) * SS, (cx + dx) * SS, col)
 
 
-def ellipse_soft(cx, cy, rx, ry, c, alpha):
-    cx, cy, rx, ry = (cx + OX) * S, (cy + OY) * S, rx * S, ry * S
-    for y in range(int(cy - ry), int(cy + ry) + 1):
-        for x in range(int(cx - rx), int(cx + rx) + 1):
-            u, v = (x - cx) / rx, (y - cy) / ry
-            d = u * u + v * v
-            if d <= 1.0:
-                blend(x, y, c, alpha * (1 - d) ** 0.7)
+def circle(cx, cy, r, col):
+    ellipse(cx, cy, r, r, col)
 
 
-def rrect(x0, y0, x1, y1, rad, c):
-    rect(x0 + rad, y0, x1 - rad, y1, c)
-    rect(x0, y0 + rad, x1, y1 - rad, c)
-    for cx, cy in ((x0 + rad, y0 + rad), (x1 - rad, y0 + rad),
-                   (x0 + rad, y1 - rad), (x1 - rad, y1 - rad)):
-        ellipse(cx, cy, rad, rad, c)
+def rrect(x0, y0, x1, y1, r, col):
+    for yy in range(int(y0 * SS), int(y1 * SS) + 1):
+        y = yy / SS
+        if y < y0 + r:
+            dy = (y0 + r) - y
+        elif y > y1 - r:
+            dy = y - (y1 - r)
+        else:
+            dy = 0
+        inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0
+        span(yy, (x0 + inset) * SS, (x1 - inset) * SS, col)
 
 
-def poly(pts, c):
-    pts = [((x + OX) * S, (y + OY) * S) for x, y in pts]
+def polygon(pts, col):
     ys = [p[1] for p in pts]
-    for y in range(int(min(ys)), int(max(ys)) + 1):
+    for yy in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
+        y = yy / SS
         xs = []
-        for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
-            if (y0 <= y < y1) or (y1 <= y < y0):
-                xs.append(x0 + (y - y0) / (y1 - y0) * (x1 - x0))
+        n = len(pts)
+        for i in range(n):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % n]
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
         xs.sort()
-        for a, b in zip(xs[::2], xs[1::2]):
-            for x in range(int(a), int(b) + 1):
-                put(x, y, c)
+        for i in range(0, len(xs) - 1, 2):
+            span(yy, xs[i] * SS, xs[i + 1] * SS, col)
 
 
-def blob(cx, cy, rx, ry, c, wobble, phase=0.0, rot=0.0):
-    """Organic closed blob: radius modulated by a few sine harmonics."""
+def line(x1, y1, x2, y2, w, col):
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy) or 1
+    nx, ny = -dy / length * w / 2, dx / length * w / 2
+    polygon([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
+             (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], col)
+    circle(x1, y1, w / 2, col)
+    circle(x2, y2, w / 2, col)
+
+
+def polyline(pts, w, col):
+    for i in range(len(pts) - 1):
+        line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w, col)
+
+
+def arc(cx, cy, r, a0, a1, w, col, steps=24):
     pts = []
-    for i in range(140):
-        t = i / 140 * 2 * math.pi
-        m = 1.0
-        for k, amp in enumerate(wobble, start=2):
-            m += amp * math.sin(k * t + phase + k * 1.7)
-        x, y = math.cos(t) * rx * m, math.sin(t) * ry * m
-        pts.append((cx + x * math.cos(rot) - y * math.sin(rot),
-                    cy + x * math.sin(rot) + y * math.cos(rot)))
-    poly(pts, c)
-    return pts
-
-
-def line(x0, y0, x1, y1, width, c):
-    steps = max(2, int(math.hypot(x1 - x0, y1 - y0) * S))
     for i in range(steps + 1):
-        t = i / steps
-        ellipse(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, width / 2, width / 2, c)
+        a = math.radians(a0 + (a1 - a0) * i / steps)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    polyline(pts, w, col)
 
 
-def curve(pts, width, c):
-    for a, b in zip(pts, pts[1:]):
-        line(a[0], a[1], b[0], b[1], width, c)
+def draw():
+    cream = C("#f6dfba")
+    wall = C("#f9e8c9")
+    wood = C("#a9744f")
+    wood_d = C("#8a5a3b")
+    wood_l = C("#c08a5e")
+    brown = C("#5b3a29")
+    teal = C("#7fb5ad")
+    teal_d = C("#4e7f78")
+    metal = C("#cfd8dc")
+    metal_d = C("#90a4ae")
+    white = C("#fffdf5")
+    pink = C("#f6a8a0")
+    red = C("#d9534f")
+    crust = C("#d98e3b")
+    crust_d = C("#b06a24")
+    crust_l = C("#eda94f")
+    crumb = C("#f7dcab")
 
+    rect(0, 0, W, H, cream)
+    rect(0, 0, W, 800, wall)
+    for x in range(0, W, 128):
+        rect(x, 0, x + 34, 800, C("#f3dcae"))
 
-def arc(cx, cy, rx, ry, a0, a1, width, c):
-    pts = []
-    for i in range(41):
-        t = a0 + (a1 - a0) * i / 40
-        pts.append((cx + math.cos(t) * rx, cy + math.sin(t) * ry))
-    curve(pts, width, c)
+    # arched window, left
+    rrect(56, 84, 316, 452, 120, brown)
+    rrect(76, 104, 296, 432, 100, C("#bfe3ea"))
+    circle(238, 176, 34, C("#ffe08a"))
+    ellipse(140, 210, 58, 24, white)
+    ellipse(180, 196, 44, 22, white)
+    rect(178, 104, 194, 432, brown)
+    rect(76, 262, 296, 278, brown)
+    rrect(44, 440, 328, 466, 10, wood)
+    polygon([(252, 440), (292, 440), (284, 408), (260, 408)], red)
+    ellipse(272, 392, 12, 24, C("#6aa84f"))
+    ellipse(252, 400, 20, 11, C("#7fbf5f"))
+    ellipse(292, 400, 20, 11, C("#5d9c46"))
 
-
-# palette
-CREAM = (253, 238, 205)
-WALL = (250, 224, 178)
-WALL2 = (244, 205, 150)
-WOOD = (176, 116, 72)
-WOOD_D = (140, 86, 50)
-TEAL = (64, 178, 172)
-TEAL_D = (38, 128, 128)
-TEAL_L = (150, 226, 216)
-FACE = (38, 52, 66)
-EYE = (255, 244, 214)
-PINK = (250, 150, 150)
-WHITE = (255, 252, 246)
-FLOUR = (255, 255, 250)
-CRUST = (214, 138, 58)
-CRUST_D = (170, 96, 36)
-CRUST_L = (242, 186, 104)
-CRUMB = (250, 222, 168)
-RED = (224, 84, 76)
-INK = (70, 48, 38)
-
-
-def scene():
-    # ---- kitchen backdrop: warm wall, arch window, shelf, counter ----
-    for y in range(H):
-        t = y / H
-        c = tuple(int(WALL[i] * (1 - t) + WALL2[i] * t) for i in range(3))
-        rect(0, y, W, y + 1, c)
-    # soft sun glow upper right
-    ellipse_soft(830, 180, 420, 420, (255, 246, 205), 0.55)
-    # arch window left
-    rrect(66, 96, 300, 470, 110, (255, 250, 232))
-    rrect(84, 114, 282, 452, 96, (178, 222, 226))
-    ellipse(150, 210, 46, 30, WHITE)
-    ellipse(196, 196, 56, 36, WHITE)
-    ellipse(238, 300, 40, 24, (235, 248, 248))
-    rect(176, 120, 190, 452, (255, 250, 232))
-    rect(84, 276, 282, 290, (255, 250, 232))
     # bunting across the top
-    cols = [RED, (246, 178, 84), TEAL, PINK, (246, 178, 84), RED, TEAL]
-    pts = [(x, 58 + 46 * math.sin(x / W * math.pi)) for x in range(0, W + 1, 32)]
-    curve(pts, 5, INK)
-    for i, x in enumerate(range(90, W - 60, 128)):
-        y = 58 + 46 * math.sin(x / W * math.pi)
-        poly([(x - 34, y), (x + 34, y + 4), (x, y + 66)], cols[i % len(cols)])
-    # counter
-    rect(0, 806, W, 1024, WOOD)
-    rect(0, 806, W, 836, (198, 140, 92))
-    for x in range(40, W, 170):
-        rect(x, 850, x + 6, 1024, WOOD_D)
-    ellipse_soft(512, 880, 430, 60, (90, 52, 30), 0.35)   # ground shadow
-    # scattered flour on the counter
-    rng = random.Random(7)
-    for _ in range(110):
-        x, y = rng.uniform(30, 994), rng.uniform(820, 990)
-        ellipse(x, y, rng.uniform(2, 9), rng.uniform(1, 4), FLOUR)
-
-    # ---- the loaf: HUGE, lopsided, held high right of the robot ----
-    # drooping saggy side first (right), then the proud big dome (left)
-    blob(742, 430, 150, 128, CRUST_D, [0.10, 0.06, 0.04], phase=1.2, rot=0.35)
-    blob(596, 356, 232, 196, CRUST, [0.07, 0.05, 0.03], phase=0.4, rot=-0.16)
-    blob(566, 322, 196, 158, CRUST_L, [0.06, 0.04, 0.03], phase=0.9, rot=-0.16)
-    # pale floury patch + scoring slashes on the dome
-    ellipse_soft(520, 268, 130, 74, CRUMB, 0.8)
-    for sx, sy, ln in ((452, 300, 92), (540, 262, 108), (632, 268, 84)):
-        arc(sx, sy, ln / 2, 26, math.pi * 1.08, math.pi * 1.92, 13, CRUMB)
-        arc(sx, sy + 8, ln / 2, 26, math.pi * 1.08, math.pi * 1.92, 6, CRUST_D)
-    # a crack where the saggy side gave up
-    curve([(700, 372), (736, 404), (724, 440), (758, 472)], 9, CRUST_D)
-    # steam curls rising off the loaf
-    for sx, ph in ((500, 0.0), (620, 1.6), (726, 3.1)):
-        pts = [(sx + 22 * math.sin(ph + t * 2.6), 176 - t * 96)
-               for t in [i / 24 for i in range(25)]]
-        curve(pts, 11, (255, 255, 255))
-    # tray under the loaf, tilted with it
-    poly([(392, 540), (880, 470), (896, 500), (408, 574)], (120, 132, 142))
-    poly([(392, 540), (880, 470), (884, 484), (398, 556)], (168, 180, 190))
-
-    # ---- robot staged left, loaf towering right of it ----
-    global OX
-    OX = -128
-    # arms reaching up to the tray (behind body)
-    line(398, 668, 556, 552, 44, TEAL_D)          # left arm up to tray edge
-    ellipse(562, 546, 34, 30, TEAL)               # left mitt
-    line(560, 660, 856, 500, 44, TEAL_D)          # right arm stretched far
-    ellipse(862, 494, 34, 30, TEAL)               # right mitt under tray
-    for fx, fy in ((544, 526), (568, 520), (592, 528),
-                   (842, 474), (866, 468), (890, 476)):
-        ellipse(fx, fy, 11, 15, TEAL_L)           # fingers gripping
-
-    # ---- the tiny robot: proud chest, chin up ----
-    # feet
-    ellipse(428, 856, 58, 26, TEAL_D)
-    ellipse(548, 856, 58, 26, TEAL_D)
-    rect(408, 812, 452, 848, TEAL_D)
-    rect(524, 812, 568, 848, TEAL_D)
-    # body
-    rrect(372, 596, 604, 830, 84, TEAL)
-    rrect(372, 596, 604, 700, 84, TEAL_L)         # light on shoulders
-    rrect(396, 640, 580, 826, 70, TEAL)
-    # apron
-    poly([(432, 668), (544, 668), (566, 824), (410, 824)], WHITE)
-    rect(432, 668, 544, 690, (240, 226, 205))
-    line(448, 668, 470, 622, 12, WHITE)           # apron straps
-    line(528, 668, 506, 622, 12, WHITE)
-    ellipse(488, 748, 34, 26, (250, 232, 200))    # apron pocket
-    # heart badge on the chest: proud baker
-    ellipse(466, 716, 17, 17, RED)
-    ellipse(496, 716, 17, 17, RED)
-    poly([(451, 724), (511, 724), (481, 762)], RED)
-    # head
-    ellipse(316, 512, 26, 40, TEAL_D)             # ear pods
-    ellipse(660, 512, 26, 40, TEAL_D)
-    ellipse(316, 512, 12, 20, (246, 196, 92))
-    ellipse(660, 512, 12, 20, (246, 196, 92))
-    rrect(330, 392, 646, 626, 108, TEAL)
-    rrect(330, 392, 646, 500, 108, TEAL_L)
-    rrect(352, 414, 624, 606, 92, TEAL)
-    # face screen
-    rrect(378, 448, 598, 592, 72, FACE)
-    # eyes: big, sparkling, gazing up at the loaf
-    for ex in (448, 534):
-        ellipse(ex, 512, 34, 44, EYE)
-        ellipse(ex + 10, 496, 17, 24, (30, 36, 48))
-        ellipse(ex + 16, 486, 7, 9, WHITE)
-        ellipse(ex + 2, 508, 4, 5, WHITE)
-    # raised proud brows
-    arc(448, 478, 34, 20, math.pi * 1.15, math.pi * 1.85, 9, EYE)
-    arc(534, 478, 34, 20, math.pi * 1.15, math.pi * 1.85, 9, EYE)
-    # open delighted smile
-    arc(491, 540, 40, 34, math.pi * 0.12, math.pi * 0.88, 11, EYE)
-    ellipse(491, 566, 22, 12, (250, 170, 160))
-    # rosy cheeks
-    ellipse_soft(408, 552, 30, 18, PINK, 0.85)
-    ellipse_soft(576, 552, 30, 18, PINK, 0.85)
-    # chef hat, tilted with effort
-    blob(452, 356, 108, 72, WHITE, [0.10, 0.07, 0.05], phase=2.0, rot=-0.22)
-    blob(560, 330, 92, 66, WHITE, [0.10, 0.07, 0.05], phase=0.6, rot=-0.22)
-    blob(506, 300, 96, 70, WHITE, [0.09, 0.06, 0.04], phase=1.1, rot=-0.22)
-    poly([(404, 420), (614, 372), (626, 424), (416, 474)], (242, 236, 224))
-    line(404, 420, 614, 372, 7, (214, 204, 186))
-    # antenna with a star, bent from the effort
-    curve([(488, 300), (470, 248), (438, 222)], 10, TEAL_D)
-    sx, sy = 430, 214
-    star = []
+    bunt = [red, C("#f2b04e"), teal, C("#e88ca0"), C("#8fbf6f")]
+    pts = [(330 + i * 34, 58 + 46 * math.sin(i / 20 * math.pi)) for i in range(21)]
+    polyline(pts, 5, brown)
     for i in range(10):
-        t = -math.pi / 2 + i * math.pi / 5
-        r = 30 if i % 2 == 0 else 13
-        star.append((sx + math.cos(t) * r, sy + math.sin(t) * r))
-    poly(star, (250, 196, 72))
+        x = 352 + i * 66
+        y = 62 + 44 * math.sin((x - 330) / 680 * math.pi)
+        polygon([(x, y), (x + 46, y + 4), (x + 22, y + 58)], bunt[i % len(bunt)])
 
-    # ---- flour dusting over robot, hat and loaf ----
-    rng = random.Random(42)
-    for _ in range(170):
-        # clustered on head/body/hat ellipse-ish region
-        cx, cy = rng.choice([(488, 500), (488, 700), (500, 350), (488, 760)])
-        x = cx + rng.gauss(0, 105)
-        y = cy + rng.gauss(0, 78)
-        if 330 < x < 650 and 250 < y < 840:
-            ellipse(x, y, rng.uniform(2, 8), rng.uniform(1.5, 5), FLOUR)
-    # one big flour handprint-smear on the cheek and belly
-    ellipse_soft(392, 520, 34, 26, FLOUR, 0.75)
-    ellipse_soft(556, 788, 44, 28, FLOUR, 0.8)
-    ellipse_soft(470, 330, 52, 30, FLOUR, 0.55)
-    # flour puff cloud at the feet
-    for px, py, pr in ((360, 852, 42), (420, 866, 52), (560, 866, 50),
-                       (622, 850, 40)):
-        ellipse_soft(px, py, pr, pr * 0.55, FLOUR, 0.8)
+    # hanging utensils, right wall
+    line(952, 470, 952, 540, 9, wood_d)
+    ellipse(952, 566, 24, 34, wood_l)
+    line(896, 470, 896, 532, 8, metal_d)
+    circle(896, 556, 24, metal)
 
-    OX = 0
-    # ---- props: flour sack + mixing bowl, kept small ----
-    poly([(96, 806), (116, 676), (212, 676), (232, 806)], (238, 222, 192))
-    rect(116, 676, 212, 706, (222, 200, 164))
-    ellipse(164, 742, 34, 26, CRUST_L)
-    arc(164, 742, 22, 12, math.pi * 1.1, math.pi * 1.9, 6, CRUST_D)
-    ellipse_soft(164, 676, 52, 16, FLOUR, 0.95)
-    # bowl right with dough ball
-    poly([(806, 806), (830, 736), (962, 736), (938, 806)], RED)
-    rect(824, 728, 968, 746, (196, 64, 58))
-    ellipse(896, 726, 52, 30, CRUMB)
-    line(928, 716, 978, 648, 13, WOOD)            # spoon
-    ellipse(982, 640, 17, 24, WOOD, rot=0.5)
-    # rolling pin on the counter, right of the robot
-    line(600, 862, 724, 846, 30, (222, 178, 128))
-    line(576, 866, 602, 862, 14, WOOD_D)
-    line(722, 846, 748, 842, 14, WOOD_D)
+    # counter
+    rect(0, 796, W, H, wood)
+    rect(0, 772, W, 812, wood_l)
+    rect(0, 812, W, 826, wood_d)
+    for x in range(60, W, 170):
+        rect(x, 840, x + 8, 1000, wood_d)
+    ellipse(512, 1010, 560, 60, C("#96633f"))
 
-    # sparkles of pride around the loaf
-    for sx, sy, sr in ((356, 250, 20), (896, 300, 24), (850, 150, 16),
-                       (300, 420, 15)):
-        poly([(sx, sy - sr), (sx + sr * 0.28, sy - sr * 0.28),
-              (sx + sr, sy), (sx + sr * 0.28, sy + sr * 0.28),
-              (sx, sy + sr), (sx - sr * 0.28, sy + sr * 0.28),
-              (sx - sr, sy), (sx - sr * 0.28, sy - sr * 0.28)],
-             (250, 200, 80))
+    # flour sack, bottom right
+    polygon([(806, 918), (818, 812), (872, 788), (930, 812), (944, 918)], C("#e8d9b8"))
+    polygon([(818, 812), (872, 788), (930, 812), (916, 838), (832, 838)], C("#d9c69c"))
+    ellipse(874, 866, 30, 20, white)
+    line(848, 900, 900, 900, 6, C("#b39b6d"))
+
+    # small red mixing bowl on counter
+    polygon([(588, 742), (716, 742), (692, 792), (612, 792)], red)
+    ellipse(652, 742, 64, 15, C("#b93f3b"))
+    ellipse(652, 740, 52, 11, white)
+    line(700, 742, 752, 690, 13, wood_l)
+
+    # --- robot (left, earnest, flour-dusted) ---
+    rrect(258, 826, 306, 886, 16, teal_d)
+    rrect(368, 826, 416, 886, 16, teal_d)
+    ellipse(272, 894, 52, 20, brown)
+    ellipse(404, 894, 52, 20, brown)
+
+    line(232, 668, 146, 772, 44, teal)
+    circle(140, 782, 34, metal)
+    circle(140, 782, 20, metal_d)
+
+    polygon([(228, 612), (452, 612), (478, 842), (202, 842)], teal)
+    rrect(258, 646, 422, 812, 42, C("#9cc8c0"))
+    polygon([(272, 640), (408, 640), (432, 828), (248, 828)], white)
+    line(272, 640, 252, 560, 12, white)
+    line(408, 640, 428, 560, 12, white)
+    rrect(306, 740, 376, 800, 12, C("#f3e2c2"))
+    line(306, 758, 376, 758, 6, C("#dcc39a"))
+    circle(341, 700, 13, red)
+    circle(330, 692, 10, red)
+    circle(352, 692, 10, red)
+
+    # right arm raised holding the tray
+    line(446, 660, 548, 520, 46, teal)
+    circle(556, 512, 36, metal)
+    circle(556, 512, 21, metal_d)
+
+    rect(312, 586, 368, 630, metal_d)
+    circle(168, 478, 30, metal_d)
+    circle(168, 478, 17, C("#f2b04e"))
+    circle(512, 478, 30, metal_d)
+    circle(512, 478, 17, C("#f2b04e"))
+    rrect(182, 330, 498, 610, 92, metal)
+    rrect(204, 352, 476, 588, 76, C("#e8f0f2"))
+
+    # chef hat, tilted jauntily
+    polygon([(232, 356), (470, 322), (486, 268), (214, 300)], white)
+    ellipse(268, 272, 84, 62, white)
+    ellipse(372, 238, 96, 72, white)
+    ellipse(452, 268, 70, 54, white)
+    line(232, 344, 476, 310, 10, C("#e3d5ba"))
+
+    # eyes gazing up proudly at the loaf
+    ellipse(282, 466, 46, 58, white)
+    ellipse(404, 460, 46, 58, white)
+    circle(300, 438, 23, C("#263238"))
+    circle(422, 432, 23, C("#263238"))
+    circle(308, 430, 8, white)
+    circle(430, 424, 8, white)
+    arc(282, 424, 44, 205, 320, 9, brown)
+    arc(404, 418, 44, 220, 335, 9, brown)
+    ellipse(238, 536, 34, 20, pink)
+    ellipse(448, 530, 34, 20, pink)
+    arc(343, 512, 40, 25, 155, 10, brown)
+    ellipse(343, 548, 20, 13, C("#8a4b3a"))
+    ellipse(343, 554, 13, 7, pink)
+    circle(343, 492, 7, metal_d)
+
+    # flour dusting on robot: patches + speckles (not snow)
+    flour = [(250, 398, 26, 12), (452, 392, 20, 10), (214, 540, 18, 10),
+             (300, 584, 24, 10), (430, 574, 18, 9), (330, 262, 30, 13),
+             (432, 250, 20, 10), (286, 700, 22, 11), (398, 782, 20, 10),
+             (250, 800, 16, 8)]
+    for (x, y, rx, ry) in flour:
+        ellipse(x, y, rx, ry, white)
+    speck = [(268, 430), (310, 404), (418, 414), (238, 492), (462, 478),
+             (356, 300), (292, 240), (470, 300), (322, 660), (372, 726),
+             (282, 756), (420, 700), (206, 580), (486, 560), (150, 760)]
+    for (x, y) in speck:
+        circle(x, y, 5, white)
+
+    # --- the loaf: huge, lopsided, dominating right-upper ---
+    polygon([(430, 512), (958, 428), (966, 458), (438, 544)], metal_d)
+    polygon([(430, 512), (958, 428), (960, 440), (434, 526)], metal)
+
+    ellipse(706, 360, 262, 152, crust_d)
+    ellipse(898, 452, 104, 138, crust_d)
+    ellipse(706, 350, 248, 140, crust)
+    ellipse(640, 292, 172, 102, crust_l)
+    ellipse(894, 446, 90, 126, crust)
+    ellipse(906, 524, 62, 58, crust)
+    ellipse(574, 382, 116, 72, crust)
+    ellipse(700, 462, 190, 30, crust_d)
+    ellipse(894, 548, 52, 24, crust_d)
+    for (x, y) in [(540, 300), (630, 262), (724, 248)]:
+        line(x - 44, y + 26, x + 44, y - 26, 26, crumb)
+        line(x - 44, y + 26, x + 44, y - 26, 12, C("#fff3d6"))
+    line(838, 392, 916, 356, 20, crumb)
+    polyline([(596, 356), (636, 380), (624, 412), (664, 434)], 7, crust_d)
+    polyline([(782, 330), (812, 362), (798, 392)], 7, crust_d)
+    polyline([(866, 452), (896, 478), (884, 508)], 6, crust_d)
+    for (x, y, rx, ry) in [(580, 252, 34, 13), (700, 222, 40, 14),
+                           (812, 300, 28, 11), (500, 340, 24, 10)]:
+        ellipse(x, y, rx, ry, C("#fbeed2"))
+    for (x, y, r) in [(452, 452, 10), (486, 488, 8), (946, 540, 9), (912, 576, 7)]:
+        circle(x, y, r, crust)
+
+    # steam curls
+    steam = C("#a8c8d0")
+    for cx, top in [(560, 128), (700, 104), (836, 140)]:
+        pts = []
+        for i in range(25):
+            t = i / 24
+            pts.append((cx + 26 * math.sin(t * math.pi * 2.2), top + 92 * (1 - t)))
+        polyline(pts, 13, steam)
+
+    # sparkles of pride
+    for (x, y, s) in [(540, 300, 20), (512, 372, 14)]:
+        polygon([(x, y - s), (x + s * 0.28, y - s * 0.28), (x + s, y),
+                 (x + s * 0.28, y + s * 0.28), (x, y + s),
+                 (x - s * 0.28, y + s * 0.28), (x - s, y),
+                 (x - s * 0.28, y - s * 0.28)], C("#f2b04e"))
 
 
-def write_png(path):
+def downsample():
+    out = bytearray(W * H * 3)
+    for y in range(H):
+        r0 = (2 * y) * SW * 3
+        r1 = (2 * y + 1) * SW * 3
+        o = y * W * 3
+        for x in range(W):
+            i0 = r0 + 6 * x
+            i1 = r1 + 6 * x
+            j = o + 3 * x
+            out[j] = (buf[i0] + buf[i0 + 3] + buf[i1] + buf[i1 + 3] + 2) // 4
+            out[j + 1] = (buf[i0 + 1] + buf[i0 + 4] + buf[i1 + 1] + buf[i1 + 4] + 2) // 4
+            out[j + 2] = (buf[i0 + 2] + buf[i0 + 5] + buf[i1 + 2] + buf[i1 + 5] + 2) // 4
+    return bytes(out)
+
+
+def write_png(path, rgb):
     raw = bytearray()
+    stride = W * 3
     for y in range(H):
         raw.append(0)
-        for x in range(W):
-            r = g = b = 0
-            for dy in range(S):
-                base = ((y * S + dy) * FW + x * S) * 3
-                for dx in range(S):
-                    i = base + dx * 3
-                    r += buf[i]
-                    g += buf[i + 1]
-                    b += buf[i + 2]
-            n = S * S
-            raw += bytes((r // n, g // n, b // n))
+        raw += rgb[y * stride:(y + 1) * stride]
 
-    def chunk(kind, data):
-        c = struct.pack(">I", len(data)) + kind + data
-        return c + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-           + chunk(b"IEND", b""))
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+    png += chunk(b"IEND", b"")
     with open(path, "wb") as f:
         f.write(png)
     return len(png)
 
 
 def main():
-    scene()
-    out = "/output/entry.png"
+    draw()
+    rgb = downsample()
     try:
         os.makedirs("/output", exist_ok=True)
-        size = write_png(out)
+        size = write_png("/output/entry.png", rgb)
+        print(f"wrote /output/entry.png ({size} bytes)")
     except OSError:
-        out = "entry.png"
-        size = write_png(out)
-    print(f"wrote {out} {W}x{H} {size} bytes")
+        size = write_png("entry.png", rgb)
+        print(f"wrote ./entry.png ({size} bytes)")
 
 
 if __name__ == "__main__":
